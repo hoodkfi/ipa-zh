@@ -21286,204 +21286,801 @@ index d845937..f544263 100644
              return
          }
          
-
-diff --git a/Dependencies/SideSign/Sources/Constants.swift b/Dependencies/SideSign/Sources/Constants.swift
-index 53d3070..8ddc73c 100644
---- a/Dependencies/SideSign/Sources/Constants.swift
-+++ b/Dependencies/SideSign/Sources/Constants.swift
-@@ -12,10 +12,13 @@ import AnisetteKit
- public enum Constants {
-     // https://gsa.apple.com/grandslam/GsService2
-     public enum GrandSlam {
--        public static let service        = "iCloud"
--        public static let headerVersion  = "1.0.1"
--        public static let authApp        = "com.apple.gs.xcode.auth"
--        public static let userAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)"
-+        public static let service              = "iCloud"
-+        public static let headerVersion        = "1.0.1"
-+        public static let authApp              = "com.apple.gs.xcode.auth"
-+        public static let clientAppName        = "Xcode"
-+        public static let clientBundleID       = "com.apple.dt.Xcode"
-+        public static let fallbackSerialNumber = "C02000000000"
-+        public static let userAgent            = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)"
+diff --git a/AltStore/Core/Components/Keychain.swift b/AltStore/Core/Components/Keychain.swift
+--- a/AltStore/Core/Components/Keychain.swift
++++ b/AltStore/Core/Components/Keychain.swift
+@@ -159,10 +159,12 @@
+         debugLog("[Keychain] Cleared Apple ID credentials & tokens (email, password, adsid, xcodeToken).")
+ 
+         if !keepAnisetteData {
++            // adi.pb is provisioned for this identifier: clearing both avoids reusing a rejected device identity.
+             self.adiPb = nil
+-            debugLog("[Keychain] Cleared Anisette ADI data (adiPb).")
++            self.identifier = nil
++            debugLog("[Keychain] Cleared Anisette identity (adiPb, identifier).")
+         } else {
+-            debugLog("[Keychain] Preserved Anisette ADI data (adiPb).")
++            debugLog("[Keychain] Preserved Anisette identity (adiPb, identifier).")
+         }
+         
+         debugLog("[Keychain] Cleared sign-in info from Keychain.")
+diff --git a/AltStore/Core/Extensions/UserDefaults+AltStore.swift b/AltStore/Core/Extensions/UserDefaults+AltStore.swift
+--- a/AltStore/Core/Extensions/UserDefaults+AltStore.swift
++++ b/AltStore/Core/Extensions/UserDefaults+AltStore.swift
+@@ -65,6 +65,14 @@
+         set { self.set(newValue, forKey: #function) }
+     }
+     @objc var customAnisetteUserAgent: String? {
++        get { self.string(forKey: #function) }
++        set { self.set(newValue, forKey: #function) }
++    }
++    @objc var signInAnisetteClientInfo: String? {
++        get { self.string(forKey: #function) }
++        set { self.set(newValue, forKey: #function) }
++    }
++    @objc var signInAnisetteUserAgent: String? {
+         get { self.string(forKey: #function) }
+         set { self.set(newValue, forKey: #function) }
+     }
+@@ -552,7 +560,7 @@
+             #keyPath(UserDefaults.menuAnisetteURL): AppConstants.Anisette.Servers.defaultServerURL,
+             #keyPath(UserDefaults.isAnisetteOfflineMode): false,
+             #keyPath(UserDefaults.disableAnisetteRotation): false,
+-            #keyPath(UserDefaults.useOnDeviceAnisette): true,
++            #keyPath(UserDefaults.useOnDeviceAnisette): false,
+             #keyPath(UserDefaults.useLocalVPN): true,
+             #keyPath(UserDefaults.acceptIPv6ConnectionConfig): false,
+             #keyPath(UserDefaults.isAutoRetryRemotePairingPortEnabled): true,
+diff --git a/SideStore/AppConstants.swift b/SideStore/AppConstants.swift
+--- a/SideStore/AppConstants.swift
++++ b/SideStore/AppConstants.swift
+@@ -97,6 +97,13 @@
+         public enum Servers {
+             public static let defaultSource        = "https://servers.sidestore.io/servers.json"
+             public static let defaultServerURL     = "https://ani.sidestore.io"
++            public static let preferredForSignIn   = [
++                "https://ani.sidestore.io",
++                "https://new.ani.sidestore.io",
++                "https://mac-ani.jkcoxson.com",
++                "https://ani.sidestore.app",
++                "https://ani.sidestore.zip"
++            ]
+             public static let connectivityCheckURL = URL(string: "https://www.apple.com/library/test/success.html")!
+         }
+ 
+diff --git a/SideStore/Core/Anisette/AnisetteConfigManager.swift b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+--- a/SideStore/Core/Anisette/AnisetteConfigManager.swift
++++ b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+@@ -130,8 +130,9 @@
+             return config
+         }()
+ 
+-        let resolvedClientInfo   = (udClientInfo?.isEmpty == false ? udClientInfo : fileConfig?.clientInfo) ?? AppConstants.Anisette.defaultClientInfo
+-        let resolvedUserAgent    = (udUserAgent?.isEmpty == false ? udUserAgent : fileConfig?.userAgent) ?? AppConstants.Anisette.defaultUserAgent
++        let signedInAs = signInClient ?? .currentMac
++        let resolvedClientInfo   = SignInClient.normalize((udClientInfo?.isEmpty == false ? udClientInfo : fileConfig?.clientInfo) ?? signedInAs.clientInfo)
++        let resolvedUserAgent    = (udUserAgent?.isEmpty == false ? udUserAgent : fileConfig?.userAgent) ?? signedInAs.userAgent
+         let resolvedDeviceID     = (udDeviceID?.isEmpty == false ? udDeviceID : fileConfig?.customDeviceID)
+         let resolvedLocalUserID  = (udLocalUserID?.isEmpty == false ? udLocalUserID : fileConfig?.customLocalUserID)
+         let resolvedLocale       = (udLocale?.isEmpty == false ? udLocale : fileConfig?.customLocale)
+@@ -151,6 +152,35 @@
+             customSerialNumber: resolvedSerialNumber,
+             customRoutingInfo: resolvedRoutingInfo
+         )
++    }
++
++    public nonisolated var signInClient: SignInClient? {
++        get {
++            let ud = UserDefaults.standard
++            guard let info = ud.signInAnisetteClientInfo, !info.isEmpty,
++                  let agent = ud.signInAnisetteUserAgent, !agent.isEmpty else { return nil }
++            return SignInClient(clientInfo: info, userAgent: agent)
++        }
++        set {
++            UserDefaults.standard.signInAnisetteClientInfo = newValue?.clientInfo
++            UserDefaults.standard.signInAnisetteUserAgent = newValue?.userAgent
++        }
++    }
++
++    public func customClient() -> SignInClient? {
++        let config = loadConfig()
++        let client = SignInClient(clientInfo: config.clientInfo, userAgent: config.userAgent)
++        if client.clientInfo == SignInClient.currentMac.clientInfo || client.clientInfo == signInClient?.clientInfo {
++            return nil
++        }
++        return client
++    }
++
++    public func makeRequestHeaders(client: SignInClient) -> AnisetteRequestHeaders {
++        makeRequestHeaders().with {
++            $0.clientInfo = client.clientInfo
++            $0.userAgent = client.userAgent
++        }
      }
  
-     // https://idmsa.apple.com/appleauth/auth/devices
-diff --git a/Dependencies/SideSign/Sources/DeveloperPortal/AuthDevices.swift b/Dependencies/SideSign/Sources/DeveloperPortal/AuthDevices.swift
-index ee092ad..51841c2 100644
---- a/Dependencies/SideSign/Sources/DeveloperPortal/AuthDevices.swift
-+++ b/Dependencies/SideSign/Sources/DeveloperPortal/AuthDevices.swift
-@@ -75,7 +75,7 @@ public extension DeveloperPortal {
-             "o": "listDevices",
-             "u": session.dsid
-         ]
--        let responseDict = try await sendAuthenticationRequest(parameters: parameters, anisetteData: session.anisetteData)
-+        let responseDict = try await sendAuthenticationRequest(parameters: parameters, anisetteData: session.anisetteData, xcodeVersion: session.xcodeVersion)
-         if let devicesList = responseDict["devices"] as? [[String: Any]] {
-             return devicesList.compactMap { dict in
-                 guard let id = (dict["id"] as? String) ?? (dict["deviceId"] as? String) else { return nil }
-@@ -139,7 +139,7 @@ public extension DeveloperPortal {
-             "deviceId": id,
-             "u": session.dsid
-         ]
--        let responseDict = try await sendAuthenticationRequest(parameters: parameters, anisetteData: session.anisetteData)
-+        let responseDict = try await sendAuthenticationRequest(parameters: parameters, anisetteData: session.anisetteData, xcodeVersion: session.xcodeVersion)
-         let success = (responseDict["status"] as? Int == 0) || (responseDict["ec"] as? Int == 0) || responseDict["Status"] != nil
-         debugLog("[SideSign] removeAuthDevice GSA result: \(success)")
-         return success
-diff --git a/Dependencies/SideSign/Sources/DeveloperPortal/Authentication.swift b/Dependencies/SideSign/Sources/DeveloperPortal/Authentication.swift
-index 0b8e0f2..c161e12 100644
+     public func makeRequestHeaders() -> AnisetteRequestHeaders {
+@@ -255,6 +285,7 @@
+         ud.customAnisetteXcodeVersion = nil
+         ud.customAnisetteSerialNumber = nil
+         ud.customAnisetteRoutingInfo  = nil
++        signInClient = nil
+         deleteConfigFile()
+ 
+         let config = AnisetteConfig(
+diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
+--- a/SideStore/Core/Anisette/AnisetteProvider.swift
++++ b/SideStore/Core/Anisette/AnisetteProvider.swift
+@@ -22,7 +22,10 @@
+ 
+     private static func fetchRemote(handler: AnisetteServerHandler? = nil) async throws -> ALTAnisetteData {
+         let serverUrlStrings = await AnisetteServersManager.shared.getActiveServerURLs()
+-        let servers = serverUrlStrings.compactMap { URL(string: $0) }
++        var servers = serverUrlStrings.compactMap { URL(string: $0) }
++        if servers.isEmpty {
++            servers = AppConstants.Anisette.Servers.preferredForSignIn.compactMap { URL(string: $0) }
++        }
+         guard !servers.isEmpty else {
+             throw AnisetteError.noServersConfigured
+         }
+@@ -70,3 +73,76 @@
+         return anisetteData
+     }
+ }
++
++// MARK: - Sign-in
++
++struct SignInIdentity: Sendable {
++    let identifier: UUID
++    let adiBlob: Data
++}
++
++extension AnisetteProvider {
++    static func signInServers() async -> [URL] {
++        var active = await AnisetteServersManager.shared.getActiveServerURLs()
++        if active.isEmpty {
++            _ = try? await AnisetteServersManager.shared.syncWithRemote()
++            active = await AnisetteServersManager.shared.getActiveServerURLs()
++        }
++        let preferred = AppConstants.Anisette.Servers.preferredForSignIn
++        if active.isEmpty { active = preferred }
++
++        let selected = UserDefaults.standard.menuAnisetteURL
++        if UserDefaults.standard.disableAnisetteRotation, let url = URL(string: selected) {
++            return [url]
++        }
++
++        let ordered = active.filter { $0 == selected }
++            + preferred.filter { $0 != selected && active.contains($0) }
++            + active.filter { $0 != selected && !preferred.contains($0) }
++        return ordered.compactMap { URL(string: $0) }
++    }
++
++    static func fetchForSignIn(_ attempt: SignInAttempt) async throws -> (data: ALTAnisetteData, identity: SignInIdentity) {
++        let config = AnisetteConfigManager.shared
++        let provider = SideSign.AnisetteDataManager.shared
++
++        var identifier = UUID()
++        var savedBlob: Data?
++        if attempt.reusesSavedIdentity, let blob = config.anisetteAdiBlob.flatMap({ Data(base64Encoded: $0) }) {
++            identifier = await config.resolveDeviceIdentifier()
++            savedBlob = blob
++        }
++
++        var headers = await config.makeRequestHeaders(client: attempt.client)
++        if !attempt.reusesSavedIdentity && attempt.number > 1 {
++            headers.deviceID = nil
++        }
++        let signInSerial = headers.serialNumber ?? AppConstants.Anisette.defaultDeviceSerialNumber
++        if savedBlob == nil && attempt.sendsSetUpSerial && headers.serialNumber == nil {
++            headers.serialNumber = SignInFailover.setUpSerial
++        }
++
++        provider.clearCache()
++        var (data, newBlob) = try await provider.fetchAnisetteData(
++            mode: .remote(server: attempt.server),
++            identifier: identifier,
++            existingAdiBlob: savedBlob,
++            headers: headers
++        )
++        data.serialNumber = signInSerial
++        guard let blob = newBlob ?? savedBlob else {
++            throw SideSign.AnisetteError.invalidAnisetteData
++        }
++        return (data, SignInIdentity(identifier: identifier, adiBlob: blob))
++    }
++
++    static func save(_ identity: SignInIdentity, from attempt: SignInAttempt) {
++        let config = AnisetteConfigManager.shared
++        config.anisetteIdentifier = identity.identifier.uuidString
++        config.anisetteAdiBlob = identity.adiBlob.base64EncodedString()
++        config.signInClient = attempt.client
++        UserDefaults.standard.menuAnisetteURL = attempt.server.absoluteString
++        UserDefaults.standard.useOnDeviceAnisette = false
++        SideSign.AnisetteDataManager.shared.clearCache()
++    }
++}
+diff --git a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+--- a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+@@ -62,9 +62,7 @@
+         """)
+     }
+ 
+-    private func getAnisetteData() async throws -> ALTAnisetteData {
+-        try await AnisetteProvider.fetch(handler: self.anisetteServerHandler)
+-    }
++
+     
+     // Main Pipeline Execution
+     override func execute(parentProgress: Progress?) async throws -> SignInResult {
+@@ -137,6 +135,7 @@
+                 return (account, session)
+             } catch {
+                 self.debugLog("[SignInOperation] authenticationLoop: Attempt failed with error: \(error)")
++                if self.isCancelled || error is CancellationError { throw OperationError.cancelled }
+                 await handler.handleSignInResult(.failure(error))
+             }
+         }
+@@ -144,13 +143,62 @@
+     
+     private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
+         self.appleIDEmailAddress = appleID
+-        
+-        let anisetteData = try await self.getAnisetteData()
++
++        let (account, session) = try await self.signInWithFailover(appleID: appleID, password: password)
++
++        AuthManager.shared.adsid = session.dsid
++        AuthManager.shared.xcodeToken = session.authToken
++        AuthManager.shared.currentAppleID = appleID
++        AuthManager.shared.password = password
++
++        return (account, session)
++    }
++
++    private func signInWithFailover(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
++        let config = AnisetteConfigManager.shared
++        let servers = await AnisetteProvider.signInServers()
++        let customClient = await config.customClient()
++
++        var saved: (server: URL, client: SignInClient)?
++        if config.anisetteAdiBlob != nil, let client = config.signInClient,
++           let server = URL(string: UserDefaults.standard.menuAnisetteURL) {
++            saved = (server, client)
++        }
++
++        do {
++            return try await SignInFailover.run(
++                servers: servers,
++                saved: saved,
++                clients: { advertised in
++                    customClient.map { [$0] } ?? SignInFailover.defaultClients(advertised)
++                }
++            ) { attempt in
++                if self.isCancelled { throw CancellationError() }
++                let (anisetteData, identity) = try await AnisetteProvider.fetchForSignIn(attempt)
++                let result = try await self.authenticate(appleID: appleID, password: password, anisetteData: anisetteData)
++                AnisetteProvider.save(identity, from: attempt)
++                return result
++            }
++        } catch {
++            guard UserDefaults.standard.useOnDeviceAnisette, SignInFailure.classify(error) != .stop else { throw error }
++            if self.isCancelled { throw CancellationError() }
++
++            self.debugLog("[SignInOperation] No server signed in. Trying On-Device Anisette once...")
++            do {
++                let anisetteData = try await OnDeviceAnisetteManager.shared.fetchAnisetteData()
++                return try await self.authenticate(appleID: appleID, password: password, anisetteData: anisetteData)
++            } catch let onDeviceError {
++                self.debugLog("[SignInOperation] On-Device Anisette failed: \(onDeviceError)")
++                throw SignInFailure.classify(onDeviceError) == .stop ? onDeviceError : error
++            }
++        }
++    }
++
++    private func authenticate(appleID: String, password: String, anisetteData: ALTAnisetteData) async throws -> (ALTAccount, ALTAppleAPISession) {
+         let handler = self.signInHandler
+-        
+         let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
+ 
+-        let (account, session) = try await AuthManager.shared.signIn(
++        return try await AuthManager.shared.signIn(
+             appleID: appleID,
+             password: password,
+             anisetteData: anisetteData,
+@@ -162,13 +210,6 @@
+                 try await handler.verificationCode(for: request)
+             }
+         )
+-        
+-        AuthManager.shared.adsid = session.dsid
+-        AuthManager.shared.xcodeToken = session.authToken
+-        AuthManager.shared.currentAppleID = appleID
+-        AuthManager.shared.password = password
+-        
+-        return (account, session)
+     }
+ 
+ 
+diff --git a/Dependencies/SideSign/Package.swift b/Package.swift
+--- a/Dependencies/SideSign/Package.swift
++++ b/Dependencies/SideSign/Package.swift
+@@ -70,6 +70,7 @@
+             name: "SideSignTests",
+             dependencies: [
+                 "SideSign",
++                "AnisetteKit",
+                 "CodeSignKit",
+                 "GSACryptoKit"
+             ],
+diff --git a/Dependencies/SideSign/Sources/Anisette/RemoteAnisetteDataProvider.swift b/Sources/Anisette/RemoteAnisetteDataProvider.swift
+--- a/Dependencies/SideSign/Sources/Anisette/RemoteAnisetteDataProvider.swift
++++ b/Dependencies/SideSign/Sources/Anisette/RemoteAnisetteDataProvider.swift
+@@ -74,15 +74,21 @@
+                 ]
+                 postReq.httpBody = try JSONSerialization.data(withJSONObject: payload)
+ 
+-                if let (data, response) = try? await URLSession.shared.data(for: postReq),
+-                   let httpResp = response as? HTTPURLResponse, httpResp.isSuccess,
+-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+-                    if let result = json["result"], result == "GetHeadersError" {
+-                        let msg = json["message"] ?? "GetHeadersError"
+-                        throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)
+-                    }
+-                    return try AnisetteDataResponse(from: json)
+-                }
++                // Do not fall back to the legacy v1 endpoint when adi.pb exists: v1 answers for
++                // the server's own machine identity, which invalidates the current session.
++                let (data, response) = try await URLSession.shared.data(for: postReq)
++                guard let httpResp = response as? HTTPURLResponse, httpResp.isSuccess else {
++                    let status = (response as? HTTPURLResponse)?.statusCode ?? -1
++                    throw AnisetteError.badServerResponse(statusCode: status, payload: String(data: data, encoding: .utf8) ?? "")
++                }
++                guard let json = try JSONSerialization.jsonObject(with: data) as? [String: String] else {
++                    throw AnisetteError.invalidAnisetteData
++                }
++                if let result = json["result"], result == "GetHeadersError" {
++                    let msg = json["message"] ?? "GetHeadersError"
++                    throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)
++                }
++                return try AnisetteDataResponse(from: json)
+             }
+         }
+ 
+diff --git a/Dependencies/SideSign/Sources/Anisette/SignInFailover.swift b/Sources/Anisette/SignInFailover.swift
+new file mode 100644
+--- /dev/null
++++ b/Dependencies/SideSign/Sources/Anisette/SignInFailover.swift
+@@ -0,0 +1,223 @@
++//
++//  SignInFailover.swift
++//  SideSign
++//
++//  Sign-in retry rules ported from BariStore (baristore/apple/gsa.py, anisette.py).
++//  Copyright (c) 2026 BariStore contributors, MIT License.
++//
++
++import Foundation
++import AnisetteKit
++
++/// Client identity sent to Apple's GrandSlam and Anisette servers.
++public struct SignInClient: Sendable, Codable, Equatable, Hashable {
++    public let clientInfo: String
++    public let userAgent: String
++
++    public init(clientInfo: String, userAgent: String) {
++        self.clientInfo = Self.normalize(clientInfo.trimmingCharacters(in: .whitespacesAndNewlines))
++        self.userAgent = userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
++    }
++
++    public static let currentMac = SignInClient(
++        clientInfo: Constants.Anisette.defaultClientInfo,
++        userAgent: Constants.Anisette.defaultUserAgent
++    )
++
++    /// Apple's GrandSlam endpoint rejects `<macOS;...>` with HTTP 503 and accepts `<Mac OS X;...>`.
++    public static func normalize(_ clientInfo: String) -> String {
++        clientInfo.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
++    }
++
++    public var namesMac: Bool {
++        clientInfo.contains("<Mac OS X;")
++    }
++
++    /// Stock client strings used by servers running Apple's Android ADI library (-80046).
++    public var usesAndroidADI: Bool {
++        let stock = ["<MacBookPro13,2> <Mac OS X;13.1;22C65>", "<MacBookPro15,1> <Mac OS X;10.15.2;19C57>"]
++        return clientInfo.contains("<Android;") || stock.contains { clientInfo.hasPrefix($0) }
++    }
++
++    public static func advertised(by server: URL) async throws -> SignInClient {
++        let base = server.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
++        guard let url = URL(string: "\(base)/v3/client_info") else { throw AnisetteError.invalidURL }
++
++        var request = URLRequest(url: url)
++        request.timeoutInterval = 8
++        request.cachePolicy = .reloadIgnoringLocalCacheData
++
++        let (data, response) = try await URLSession.shared.data(for: request)
++        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
++        guard status == 200 else {
++            throw AnisetteError.badServerResponse(statusCode: status, payload: server.host ?? base)
++        }
++        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
++              let info = json["client_info"] as? String, !info.isEmpty else {
++            throw AnisetteError.invalidAnisetteData
++        }
++        let agent = json["user_agent"] as? String ?? ""
++        return SignInClient(
++            clientInfo: info,
++            userAgent: agent.isEmpty ? Constants.Anisette.defaultUserAgent : agent
++        )
++    }
++}
++
++public enum SignInFailure: Sendable, Equatable {
++    case identityMismatch
++    case identityRefused
++    case serviceUnavailable
++    case stop
++    case other
++
++    public static func classify(_ error: Error) -> SignInFailure {
++        if error is CancellationError { return .stop }
++
++        if let error = error as? ServerError {
++            guard case .underlyingError(let code, _) = error else { return .other }
++            switch code {
++            case GrandSlamAuthErrorCodes.environmentMismatch:       return .identityMismatch
++            case -80045, -80046, -23782, -22410:                    return .identityRefused
++            case HTTPStatusCodes.serviceUnavailable:                return .serviceUnavailable
++            case HTTPStatusCodes.tooManyRequests,
++                 GrandSlamAuthErrorCodes.unknownAccount,
++                 GrandSlamAuthErrorCodes.rateLimited,
++                 GrandSlamAuthErrorCodes.tooManyAttempts,
++                 GrandSlamAuthErrorCodes.tooManyCodesRequested:     return .stop
++            default:                                                return .other
++            }
++        }
++
++        if let error = error as? DeveloperPortalError {
++            if case .authenticationHandshakeFailed = error { return .other }
++            return .stop
++        }
++
++        if let error = error as? AnisetteKit.AnisetteError,
++           case .httpError(let status, _) = error, status == HTTPStatusCodes.tooManyRequests {
++            return .stop
++        }
++        return .other
++    }
++}
++
++public struct SignInAttempt: Sendable, Equatable {
++    public let server: URL
++    public let client: SignInClient
++    public let number: Int
++    public let reusesSavedIdentity: Bool
++    public let sendsSetUpSerial: Bool
++}
++
++public enum SignInFailover {
++    public static let identitiesPerServer = 20
++
++    /// Placeholder serial sent only during new-identity provisioning to reduce -29004 rejections.
++    public static let setUpSerial = "C02000000000"
++    static let refusalsWithSetUpSerial = 2
++
++    public static func run<Value: Sendable>(
++        servers: [URL],
++        saved: (server: URL, client: SignInClient)? = nil,
++        identitiesPerServer: Int = SignInFailover.identitiesPerServer,
++        advertised: @Sendable (URL) async throws -> SignInClient = { try await SignInClient.advertised(by: $0) },
++        clients: @Sendable (SignInClient) -> [SignInClient] = SignInFailover.defaultClients,
++        attempt: (SignInAttempt) async throws -> Value
++    ) async throws -> Value {
++        var lastError: Error = AnisetteError.noServersConfigured
++        var refusals: [SignInClient: Int] = [:]
++        var number = 0
++        var mismatches = 0
++        var refusedWithSerial = 0
++
++        var ordered = servers
++        if let saved, let index = ordered.firstIndex(of: saved.server) {
++            ordered.insert(ordered.remove(at: index), at: 0)
++        }
++
++        for server in ordered {
++            guard mismatches < 2 * identitiesPerServer else { break }
++            try Task.checkCancellation()
++
++            let serverClient: SignInClient
++            do {
++                serverClient = try await advertised(server)
++                if serverClient.usesAndroidADI {
++                    throw AnisetteError.providerNotReady("\(server.host ?? "server") uses Apple's Android library, which Apple refuses")
++                }
++            } catch {
++                debugLog("[SignInFailover] Skipping \(server.absoluteString): \(error.localizedDescription)")
++                if number == 0 { lastError = error }
++                continue
++            }
++
++            var candidates = clients(serverClient)
++            let savedClient = saved.flatMap { $0.server == server ? $0.client : nil }
++            if let savedClient, let index = candidates.firstIndex(of: savedClient) {
++                candidates.insert(candidates.remove(at: index), at: 0)
++            }
++
++            let share = servers.count > 1 ? identitiesPerServer : 2 * identitiesPerServer
++            let limit = min(2 * identitiesPerServer, mismatches + share)
++
++            nextClient: for client in candidates {
++                while refusals[client, default: 0] < 2 {
++                    try Task.checkCancellation()
++                    number += 1
++                    let current = SignInAttempt(
++                        server: server,
++                        client: client,
++                        number: number,
++                        reusesSavedIdentity: number == 1 && client == savedClient,
++                        sendsSetUpSerial: refusedWithSerial < refusalsWithSetUpSerial
++                    )
++                    debugLog("[SignInFailover] Attempt \(number): \(server.absoluteString) as \(client.clientInfo)")
++
++                    do {
++                        return try await attempt(current)
++                    } catch {
++                        lastError = error
++                        let failure = SignInFailure.classify(error)
++                        debugLog("[SignInFailover] Attempt \(number) failed (\(failure)): \(error.localizedDescription)")
++
++                        switch failure {
++                        case .stop:
++                            throw error
++                        case .identityMismatch:
++                            mismatches += 1
++                            if current.sendsSetUpSerial && !current.reusesSavedIdentity { refusedWithSerial += 1 }
++                            if mismatches >= limit { break nextClient }
++                            continue
++                        case .serviceUnavailable:
++                            refusals[client, default: 0] += 1
++                            continue nextClient
++                        case .identityRefused, .other:
++                            if current.reusesSavedIdentity { continue }
++                            if current.sendsSetUpSerial, refusedSetUp(error) {
++                                refusedWithSerial = refusalsWithSetUpSerial
++                                continue
++                            }
++                            continue nextClient
++                        }
++                    }
++                }
++            }
++        }
++        throw lastError
++    }
++
++    private static func refusedSetUp(_ error: Error) -> Bool {
++        guard let error = error as? AnisetteKit.AnisetteError else { return false }
++        switch error {
++        case .httpError(let status, _): return (400..<500).contains(status)
++        case .invalidResponse:          return true
++        default:                        return false
++        }
++    }
++
++    public static let defaultClients: @Sendable (SignInClient) -> [SignInClient] = { advertised in
++        guard advertised.namesMac, advertised != .currentMac else { return [advertised] }
++        return [.currentMac, advertised]
++    }
++}
+diff --git a/Dependencies/SideSign/Sources/Constants.swift b/Sources/Constants.swift
+--- a/Dependencies/SideSign/Sources/Constants.swift
++++ b/Dependencies/SideSign/Sources/Constants.swift
+@@ -15,6 +15,8 @@
+         public static let service        = "iCloud"
+         public static let headerVersion  = "1.0.1"
+         public static let authApp        = "com.apple.gs.xcode.auth"
++        public static let clientBundleID = "com.apple.dt.Xcode"
++        public static let clientAppName  = "Xcode"
+         public static let userAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)"
+     }
+ 
+@@ -126,7 +128,8 @@
+     }
+ 
+     public enum Anisette {
+-        public static let defaultClientInfo     = AnisetteConstants.defaultClientInfo
++        // "Mac OS X", not "macOS": GrandSlam answers "<macOS;" with HTTP 503.
++        public static let defaultClientInfo     = "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+         public static let defaultUserAgent      = AnisetteConstants.defaultUserAgent
+ 
+         public enum URLs {
+@@ -170,6 +173,8 @@
+     public static let tooManyCodesRequested               = -20102
+     public static let tooManyAttempts                     = -21668
+     public static let rateLimited                         = -22411
++    public static let environmentMismatch                 = -29004
++    public static let unknownAccount                      = -20970
+ }
+ 
+ public enum DeveloperPortalResultCodes {
+diff --git a/Dependencies/SideSign/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
 --- a/Dependencies/SideSign/Sources/DeveloperPortal/Authentication.swift
 +++ b/Dependencies/SideSign/Sources/DeveloperPortal/Authentication.swift
-@@ -27,12 +27,14 @@ public extension DeveloperPortal {
-         debugLog("[SideSign] Starting authenticate...")
-         verboseLog("[SideSign] Authenticating Apple ID: \(sanitizedAppleID)")
- 
-+        let serialNumber = resolvedSerialNumber(from: anisetteData)
-         let clientDictionary: [String: any Sendable] = [
-             "bootstrap": true,
-             "icscrec": true,
+@@ -33,6 +33,7 @@
              "pbe": false,
              "prkgen": true,
              "svct": customHeaders.grandSlam.service,
-+            "capp": customHeaders.grandSlam.clientAppName,
++            "capp": Constants.GrandSlam.clientAppName,
              "loc": anisetteData.locale,
              "X-Apple-Locale": anisetteData.locale,
              "X-Apple-I-MD": anisetteData.oneTimePassword,
-@@ -40,7 +42,7 @@ public extension DeveloperPortal {
-             "X-Mme-Device-Id": anisetteData.deviceID,
-             "X-Apple-I-MD-LU": anisetteData.localUserID,
-             "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
--            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
-+            "X-Apple-I-SRL-NO": serialNumber,
-             "X-Apple-I-Client-Time": anisetteData.clientTime,
-             "X-Apple-I-TimeZone": anisetteData.timeZone
-         ]
-@@ -64,7 +66,7 @@ public extension DeveloperPortal {
-         ]
- 
-         debugLog("[SideSign] Sending authentication 'init' request...")
--        let initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData)
-+        let initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
- 
-         guard let c = initResponse["c"] as? String,
-               let salt = initResponse["s"] as? Data,
-@@ -127,7 +129,7 @@ public extension DeveloperPortal {
-             "u": sanitizedAppleID
-         ]
- 
--        let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData)
-+        let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
-         debugLog("[SideSign] SRP complete step finished.")
- 
-         guard let encryptedData = completeResponseDictionary["spd"] as? Data else {
-@@ -287,7 +289,7 @@ public extension DeveloperPortal {
-             "u": dsid
-         ]
- 
--        let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData)
-+        let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
-         let session = Session(
-             dsid: dsid,
-             authToken: fetchedToken.token,
-@@ -302,7 +304,16 @@ public extension DeveloperPortal {
-         return AuthSession(account: account, session: session)
-     }
- 
--    func sendAuthenticationRequest(parameters requestParameters: [String: any Sendable], anisetteData: AnisetteData) async throws -> [String: any Sendable] {
-+    private func resolvedSerialNumber(from anisetteData: AnisetteData) -> String {
-+        let trimmed = anisetteData.serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
-+        return (trimmed.isEmpty || trimmed == "0") ? Constants.GrandSlam.fallbackSerialNumber : trimmed
-+    }
-+
-+    private func resolvedClientInfo(from anisetteData: AnisetteData) -> String {
-+        anisetteData.clientInfo.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
-+    }
-+
-+    func sendAuthenticationRequest(parameters requestParameters: [String: any Sendable], anisetteData: AnisetteData, xcodeVersion: String? = nil) async throws -> [String: any Sendable] {
-         let requestURL = Constants.URLs.grandSlamAuth
-         let h = customHeaders
- 
-@@ -317,13 +328,20 @@ public extension DeveloperPortal {
-         request.httpMethod = "POST"
-         request.httpBody = plistData
- 
--        let headers: [String: String] = [
-+        var headers: [String: String] = [
+@@ -321,10 +322,16 @@
              "Content-Type": "text/x-xml-plist",
--            "X-MMe-Client-Info": anisetteData.clientInfo,
-+            "X-MMe-Client-Info": resolvedClientInfo(from: anisetteData),
+             "X-MMe-Client-Info": anisetteData.clientInfo,
              "Accept": "*/*",
-             "User-Agent": h.grandSlam.userAgent,
-+            "X-Apple-Client-App-Name": h.grandSlam.clientAppName,
-+            "X-Apple-I-Client-Bundle-Id": h.grandSlam.clientBundleID,
-+            "X-Apple-App-Info": h.grandSlam.authApp,
-+            "X-Apple-I-SRL-NO": resolvedSerialNumber(from: anisetteData),
+-            "User-Agent": h.grandSlam.userAgent,
++            "User-Agent": h.grandSlam.userAgent == Constants.GrandSlam.userAgent ? anisetteData.userAgent : h.grandSlam.userAgent,
              "Connection": "close"
          ]
-+        if let xcodeVersion = xcodeVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !xcodeVersion.isEmpty {
-+            headers["X-Xcode-Version"] = xcodeVersion
-+        }
          headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
++
++        // Apple returns -20970 if GrandSlam init/complete requests omit app identity headers.
++        if let operation = requestParameters["o"] as? String, operation == "init" || operation == "complete" {
++            request.setValue(Constants.GrandSlam.clientBundleID, forHTTPHeaderField: "X-Apple-I-Client-Bundle-Id")
++            request.setValue(Constants.GrandSlam.clientAppName, forHTTPHeaderField: "X-Apple-Client-App-Name")
++        }
  
          if let allHeaders = request.allHTTPHeaderFields {
-@@ -386,8 +404,8 @@ public extension DeveloperPortal {
-         let timeToLive: TimeInterval?
-     }
+             verboseLog("[SideSign] sendAuthenticationRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
+@@ -340,6 +347,11 @@
  
--    private func fetchAuthToken(app: String, parameters: [String: any Sendable], sessionKey: Data, anisetteData: AnisetteData) async throws -> FetchedAuthToken {
--        let responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData)
-+    private func fetchAuthToken(app: String, parameters: [String: any Sendable], sessionKey: Data, anisetteData: AnisetteData, xcodeVersion: String? = nil) async throws -> FetchedAuthToken {
-+        let responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
- 
-         guard let encryptedToken = responseDictionary["et"] as? Data else {
-             let payload = prettyJSONString(from: responseDictionary)
-diff --git a/Dependencies/SideSign/Sources/SideSignHeaders.swift b/Dependencies/SideSign/Sources/SideSignHeaders.swift
-index e4ae152..52ac458 100644
---- a/Dependencies/SideSign/Sources/SideSignHeaders.swift
-+++ b/Dependencies/SideSign/Sources/SideSignHeaders.swift
-@@ -27,18 +27,43 @@ public struct SideSignHeaders: Codable, Sendable, Equatable {
-         public var service: String
-         public var headerVersion: String
-         public var authApp: String
-+        public var clientAppName: String
-+        public var clientBundleID: String
-         public var userAgent: String
- 
-         public init(
-             service: String = Constants.GrandSlam.service,
-             headerVersion: String = Constants.GrandSlam.headerVersion,
-             authApp: String = Constants.GrandSlam.authApp,
--            userAgent: String = Constants.GrandSlam.userAgent
-+            userAgent: String = Constants.GrandSlam.userAgent,
-+            clientAppName: String = Constants.GrandSlam.clientAppName,
-+            clientBundleID: String = Constants.GrandSlam.clientBundleID
-         ) {
-             self.service = service
-             self.headerVersion = headerVersion
-             self.authApp = authApp
-             self.userAgent = userAgent
-+            self.clientAppName = clientAppName
-+            self.clientBundleID = clientBundleID
-+        }
+         let httpResponse = response as? HTTPURLResponse
+         let statusCode = httpResponse?.statusCode ?? 0
 +
-+        private enum CodingKeys: String, CodingKey {
-+            case service
-+            case headerVersion
-+            case authApp
-+            case clientAppName
-+            case clientBundleID
-+            case userAgent
++        if statusCode == HTTPStatusCodes.serviceUnavailable || statusCode == HTTPStatusCodes.tooManyRequests {
++            debugLog("[SideSign] Auth endpoint refused the request (HTTP \(statusCode))")
++            throw ServerError.underlyingError(code: statusCode, message: HTTPStatusCodes.localizedDescription(for: statusCode))
 +        }
-+
-+        public init(from decoder: Decoder) throws {
-+            let container = try decoder.container(keyedBy: CodingKeys.self)
-+            self.service = try container.decodeIfPresent(String.self, forKey: .service) ?? Constants.GrandSlam.service
-+            self.headerVersion = try container.decodeIfPresent(String.self, forKey: .headerVersion) ?? Constants.GrandSlam.headerVersion
-+            self.authApp = try container.decodeIfPresent(String.self, forKey: .authApp) ?? Constants.GrandSlam.authApp
-+            self.clientAppName = try container.decodeIfPresent(String.self, forKey: .clientAppName) ?? Constants.GrandSlam.clientAppName
-+            self.clientBundleID = try container.decodeIfPresent(String.self, forKey: .clientBundleID) ?? Constants.GrandSlam.clientBundleID
-+            self.userAgent = try container.decodeIfPresent(String.self, forKey: .userAgent) ?? Constants.GrandSlam.userAgent
-         }
-     }
  
+         guard !data.isEmpty else {
+             debugLog("[SideSign] Auth endpoint returned 0 bytes (HTTP \(statusCode))")
+diff --git a/Dependencies/SideSign/Tests/SideSignTests/SideSignTests.swift b/Tests/SideSignTests/SideSignTests.swift
+--- a/Dependencies/SideSign/Tests/SideSignTests/SideSignTests.swift
++++ b/Dependencies/SideSign/Tests/SideSignTests/SideSignTests.swift
+@@ -6,6 +6,7 @@
+ //  Copyright © 2026 SideSign. All rights reserved.
+ //
+ 
++import Foundation
+ import Testing
+ @testable import SideSign
+ import CodeSignKit
+diff --git a/Dependencies/SideSign/Tests/SideSignTests/SignInFailoverTests.swift b/Tests/SideSignTests/SignInFailoverTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Dependencies/SideSign/Tests/SideSignTests/SignInFailoverTests.swift
+@@ -0,0 +1,121 @@
++import Foundation
++import Testing
++import AnisetteKit
++@testable import SideSign
++
++@Suite("Sign-in failover")
++struct SignInFailoverTests {
++    let a = URL(string: "https://a.example")!
++    let b = URL(string: "https://b.example")!
++    let c = URL(string: "https://c.example")!
++    let mac = SignInClient(clientInfo: "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <x>", userAgent: "akd/1.0")
++
++    final class Log: @unchecked Sendable { var attempts: [SignInAttempt] = [] }
++
++    private func apple(_ code: Int) -> ServerError { .underlyingError(code: code, message: "test") }
++
++    private func run(
++        _ servers: [URL],
++        saved: (server: URL, client: SignInClient)? = nil,
++        identities: Int = 3,
++        advertised: (@Sendable (URL) async throws -> SignInClient)? = nil,
++        answer: (SignInAttempt) -> Error?
++    ) async -> (attempts: [SignInAttempt], error: Error?) {
++        let log = Log(), mac = self.mac
++        do {
++            _ = try await SignInFailover.run(
++                servers: servers, saved: saved, identitiesPerServer: identities,
++                advertised: advertised ?? { _ in mac }
++            ) { attempt -> Bool in
++                log.attempts.append(attempt)
++                if let error = answer(attempt) { throw error }
++                return true
++            }
++            return (log.attempts, nil)
++        } catch {
++            return (log.attempts, error)
++        }
++    }
++
++    @Test func xcodeIdentityConstantsAreConfigured() {
++        #expect(Constants.GrandSlam.clientAppName == "Xcode")
++        #expect(Constants.GrandSlam.clientBundleID == "com.apple.dt.Xcode")
++    }
++
++    @Test func defaultClientIsNotTheRefusedSpelling() {
++        #expect(!Constants.Anisette.defaultClientInfo.contains("<macOS;"))
++        #expect(SignInClient(clientInfo: "<Mac15,7> <macOS;27.0;26A5378j> <x>", userAgent: "").clientInfo
++                == "<Mac15,7> <Mac OS X;27.0;26A5378j> <x>")
++    }
++
++    @Test func mismatchGetsNewIdentitiesOnTheSameServer() async {
++        let r = await run([a, b]) { $0.number < 3 ? self.apple(-29004) : nil }
++        #expect(r.error == nil)
++        #expect(r.attempts.map(\.server) == [a, a, a])
++        #expect(r.attempts.allSatisfy { !$0.reusesSavedIdentity })
++    }
++
++    @Test func mismatchStopsAfterTwoServers() async {
++        let r = await run([a, b, c]) { _ in self.apple(-29004) }
++        #expect(r.attempts.map(\.server) == [a, a, a, b, b, b])
++        #expect(r.error != nil)
++    }
++
++    @Test func onlyServerGetsBothShares() async {
++        let r = await run([a]) { _ in self.apple(-29004) }
++        #expect(r.attempts.count == 6)
++    }
++
++    @Test func serviceUnavailableTriesTheOtherClientThenServers() async {
++        let r = await run([a, b, c]) { _ in self.apple(503) }
++        #expect(r.attempts.map(\.server) == [a, a, b, b])
++        #expect(r.attempts.map(\.client) == [.currentMac, mac, .currentMac, mac])
++    }
++
++    @Test(arguments: [429, -20970, -22411, -21668, -20102]) func accountProblemsStopAtOnce(code: Int) async {
++        let r = await run([a, b]) { _ in self.apple(code) }
++        #expect(r.attempts.count == 1)
++    }
++
++    @Test func wrongPasswordAndCancelStopAtOnce() async {
++        let wrong = await run([a, b]) { _ in DeveloperPortalError.incorrectCredentials() }
++        #expect(wrong.attempts.count == 1)
++        let cancelled = await run([a, b]) { _ in CancellationError() }
++        #expect(cancelled.attempts.count == 1)
++    }
++
++    @Test func savedIdentityIsTriedOnceAndFirst() async {
++        let r = await run([a, b], saved: (b, mac)) { $0.number == 1 ? self.apple(-22410) : nil }
++        #expect(r.attempts.map(\.server) == [b, b])
++        #expect(r.attempts.map(\.reusesSavedIdentity) == [true, false])
++        #expect(r.attempts.map(\.client) == [mac, mac])
++    }
++
++    @Test func setUpSerialIsDroppedAfterTwoRefusals() async {
++        let r = await run([a]) { _ in self.apple(-29004) }
++        #expect(r.attempts.map(\.sendsSetUpSerial) == [true, true, false, false, false, false])
++    }
++
++    @Test func refusedSavedIdentityDoesNotCountAgainstTheSerial() async {
++        let r = await run([a], saved: (a, mac)) { _ in self.apple(-29004) }
++        #expect(r.attempts.map(\.sendsSetUpSerial) == [true, true, true, false, false, false])
++    }
++
++    @Test func refusedSetUpIsTriedAgainWithoutTheSerial() async {
++        let r = await run([a]) { $0.sendsSetUpSerial ? AnisetteKit.AnisetteError.httpError(statusCode: 401, message: "") : nil }
++        #expect(r.error == nil)
++        #expect(r.attempts.map(\.sendsSetUpSerial) == [true, false])
++        #expect(r.attempts.map(\.client) == [.currentMac, .currentMac])
++    }
++
++    @Test func deadAndAndroidServersAreSkippedWithoutHidingApplesAnswer() async {
++        let mac = self.mac, a = self.a, b = self.b
++        let r = await run([a, b, c], advertised: { url in
++            if url == a { return mac }
++            if url == b { return SignInClient(clientInfo: "<MacBookPro13,2> <macOS;13.1;22C65> <x>", userAgent: "") }
++            throw URLError(.timedOut)
++        }) { _ in self.apple(-80046) }
++        #expect(r.attempts.map(\.server) == [a, a])
++        #expect((r.error as? ServerError)?.errorDescription?.contains("-80046") == true)
++    }
++}
